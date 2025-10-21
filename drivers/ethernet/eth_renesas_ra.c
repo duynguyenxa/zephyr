@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "r_ether_api.h"
 #define DT_DRV_COMPAT renesas_ra_ethernet
 
 /* Renesas RA ethernet driver */
@@ -35,7 +36,13 @@ LOG_MODULE_REGISTER(LOG_MODULE_NAME, LOG_LEVEL);
 #define ETHER_TOTAL_BUF_NUM    (CONFIG_ETH_RENESAS_TX_BUF_NUM + CONFIG_ETH_RENESAS_RX_BUF_NUM)
 #define ETHER_EE_RECEIVE_EVENT_MASK                                                                \
 	(ETHER_EESR_EVENT_MASK_RFOF | ETHER_EESR_EVENT_MASK_RDE | ETHER_EESR_EVENT_MASK_FR |       \
-	 ETHER_EESR_EVENT_MASK_RFCOF)
+	 ETHER_EESR_EVENT_MASK_TFUF | ETHER_EESR_EVENT_MASK_TDE | ETHER_EESR_EVENT_MASK_TC | 0U)
+
+#if CONFIG_ETH_RENESAS_RA_USE_ZERO_COPY
+#define ETHER_USE_ZERO_COPY ETHER_ZEROCOPY_ENABLE
+#else
+#define ETHER_USE_ZERO_COPY ETHER_ZEROCOPY_DISABLE
+#endif
 
 BUILD_ASSERT(DT_INST_ENUM_IDX(0, phy_connection_type) <= 1, "Invalid PHY connection setting");
 
@@ -55,7 +62,10 @@ struct renesas_ra_eth_context {
 
 	K_KERNEL_STACK_MEMBER(thread_stack, CONFIG_ETH_RA_RX_THREAD_STACK_SIZE);
 	struct k_thread thread;
+	uint8_t txb[NET_ETH_MAX_FRAME_SIZE];
+	uint8_t rxb[NET_ETH_MAX_FRAME_SIZE];
 	struct k_sem rx_sem;
+	struct k_sem tx_sem;
 	ether_instance_ctrl_t ctrl;
 	/** pinctrl configs */
 	const struct pinctrl_dev_config *pcfg;
@@ -66,16 +76,25 @@ struct renesas_ra_eth_config {
 	const struct device *phy_dev;
 };
 
+
+#define ETHER_BUFFER_ALIGN(s) static __aligned(s)
+
 /*
  * In some Renesas SoCs, Ethernet peripheral is always a non-secure bus master.
  * In that case, placing the Ethernet buffer in non-secure RAM is necessary.
  */
-#define ETHER_BUFFER_ALIGN(s) static __aligned(s)
 #if defined(CONFIG_ETH_RENESAS_RA_USE_NS_BUF)
-#define ETHER_BUFFER_PLACE_IN_SECTION __attribute__((section(".ns_buffer.eth")))
+  #if defined(CONFIG_NOCACHE_MEMORY)
+    #define ETHER_BUFFER_PLACE_IN_SECTION __nocache __attribute__((section(".ns_buffer.eth")))
+  #else
+    #define ETHER_BUFFER_PLACE_IN_SECTION __attribute__((section(".ns_buffer.eth")))
+  #endif
+#elif defined(CONFIG_NOCACHE_MEMORY)
+  #define ETHER_BUFFER_PLACE_IN_SECTION __nocache
 #else
-#define ETHER_BUFFER_PLACE_IN_SECTION
+  #define ETHER_BUFFER_PLACE_IN_SECTION
 #endif
+
 
 #define DECLARE_ETHER_RX_BUFFER(idx, _)                                                            \
 	ETHER_BUFFER_ALIGN(32)                                                                     \
@@ -123,7 +142,7 @@ const ether_phy_instance_t g_ether_phy0 = {.p_ctrl = &g_ether_phy0_ctrl,
 
 const ether_cfg_t g_ether0_cfg = {
 	.channel = ETHER_CHANNEL0,
-	.zerocopy = ETHER_ZEROCOPY_DISABLE,
+	.zerocopy = ETHER_USE_ZERO_COPY,
 	.multicast = ETHER_MULTICAST_ENABLE,
 	.promiscuous = ETHER_PROMISCUOUS_DISABLE,
 	.flow_control = ETHER_FLOW_CONTROL_DISABLE,
@@ -159,8 +178,16 @@ void renesas_ra_eth_callback(ether_callback_args_t *p_args)
 	struct device *dev = (struct device *)p_args->p_context;
 	struct renesas_ra_eth_context *ctx = dev->data;
 
-	if (p_args->event == ETHER_EVENT_RX_COMPLETE) {
+	switch (p_args->event) {
+	case ETHER_EVENT_RX_COMPLETE:
+	case ETHER_EVENT_RX_MESSAGE_LOST:
 		k_sem_give(&ctx->rx_sem);
+		break;
+	case ETHER_EVENT_TX_COMPLETE:
+		k_sem_give(&ctx->tx_sem);
+		break;
+	default:
+		break;
 	}
 }
 
@@ -281,26 +308,43 @@ static void renesas_ra_eth_initialize(struct net_if *iface)
 
 static int renesas_ra_eth_tx(const struct device *dev, struct net_pkt *pkt)
 {
-	fsp_err_t err = FSP_SUCCESS;
 	struct renesas_ra_eth_context *ctx = dev->data;
+	fsp_err_t err;
 	uint16_t len = net_pkt_get_len(pkt);
-	static uint8_t tx_buf[NET_ETH_MAX_FRAME_SIZE];
+	uint8_t *tx_buf = ctx->txb;
 
 	if (net_pkt_read(pkt, tx_buf, len)) {
 		goto error;
 	}
-
-	/* Check if packet length is less than minimum Ethernet frame size */
+	/* Pad short packets */
 	if (len < NET_ETH_MINIMAL_FRAME_SIZE) {
-		/* Add padding to meet the minimum frame size */
 		memset(tx_buf + len, 0, NET_ETH_MINIMAL_FRAME_SIZE - len);
 		len = NET_ETH_MINIMAL_FRAME_SIZE;
 	}
 
+	/* Clear semaphore before starting transfer */
+	k_sem_reset(&ctx->tx_sem);
+
+	/* Start transmission */
 	err = R_ETHER_Write(&ctx->ctrl, tx_buf, len);
 	if (err != FSP_SUCCESS) {
-		goto error;
+		LOG_ERR("R_ETHER_Write failed (%d)", err);
+		return -EIO;
 	}
+
+	/* Wait for TX completion with timeout (e.g., 100 ms) */
+	if (k_sem_take(&ctx->tx_sem, K_MSEC(100)) != 0) {
+		LOG_ERR("TX timeout");
+		return -ETIMEDOUT;
+	}
+
+#if CONFIG_ETH_RENESAS_RA_USE_ZERO_COPY
+	err = R_ETHER_TxStatusGet(&ctx->ctrl, (void *)tx_buf);\
+	if(err != FSP_SUCCESS) {
+		LOG_ERR("Transmit buffer failed (%d)", err);
+		return -EIO;
+	}
+#endif
 
 	return 0;
 
@@ -324,16 +368,17 @@ static void renesas_ra_eth_isr(const struct device *dev)
 static struct net_pkt *renesas_ra_eth_rx(const struct device *dev)
 {
 	fsp_err_t err = FSP_SUCCESS;
-	struct renesas_ra_eth_context *ctx;
+	struct renesas_ra_eth_context *ctx = dev->data;
 	struct net_pkt *pkt = NULL;
 	uint32_t len = 0;
-	static uint8_t rx_buf[NET_ETH_MAX_FRAME_SIZE];
+	uint8_t *rx_buf;
 
-	__ASSERT_NO_MSG(dev != NULL);
-	ctx = dev->data;
-	__ASSERT_NO_MSG(ctx != NULL);
-
+#if (CONFIG_ETH_RENESAS_RA_USE_ZERO_COPY)
+	err = R_ETHER_Read(&ctx->ctrl,  (void *) &rx_buf, &len);
+#else
+	rx_buf = ctx->rxb;
 	err = R_ETHER_Read(&ctx->ctrl, rx_buf, &len);
+#endif
 	if ((err != FSP_SUCCESS) && (err != FSP_ERR_ETHER_ERROR_NO_DATA)) {
 		LOG_ERR("Failed to read packets");
 		goto out;
@@ -351,6 +396,11 @@ static struct net_pkt *renesas_ra_eth_rx(const struct device *dev)
 		pkt = NULL;
 		goto out;
 	}
+
+#ifdef CONFIG_ETH_RENESAS_RA_USE_ZERO_COPY
+	R_ETHER_RxBufferUpdate(&ctx->ctrl, (void *)rx_buf);
+#endif
+
 
 out:
 	if (pkt == NULL) {
@@ -427,6 +477,7 @@ int renesas_ra_eth_init(const struct device *dev)
 	static struct renesas_ra_eth_context eth_0_context = {                                     \
 		.mac = DT_INST_PROP(0, local_mac_address),                                         \
 		.rx_sem = Z_SEM_INITIALIZER(eth_0_context.rx_sem, 0, UINT_MAX),                    \
+		.tx_sem = Z_SEM_INITIALIZER(eth_0_context.tx_sem, 0, 1),                           \
 		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(0),                                         \
 	};                                                                                         \
                                                                                                    \

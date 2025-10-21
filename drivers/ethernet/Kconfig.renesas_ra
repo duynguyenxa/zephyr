@@ -26,12 +26,12 @@ config ETH_RA_RX_THREAD_PRIORITY
 
 config ETH_RENESAS_TX_BUF_NUM
 	int "Number of Transmit buffer"
-	default 4
+	default 8
 	range 1 8
 
 config ETH_RENESAS_RX_BUF_NUM
 	int "Number of Receive buffer"
-	default 4
+	default 8
 	range 1 8
 
 config ETH_RENESAS_RA_USE_NS_BUF
@@ -39,5 +39,12 @@ config ETH_RENESAS_RA_USE_NS_BUF
 	default y if SOC_SERIES_RA6M5 || SOC_SERIES_RA6M4
 	depends on CPU_HAS_TEE
 	depends on !ARM_SECURE_FIRMWARE && !ARM_NONSECURE_FIRMWARE
+
+config ETH_RENESAS_RA_USE_ZERO_COPY
+	bool "Use zero copy feature"
+	default y
+	help
+	  Enable zero copy feature to reduce CPU load during packet
+	  transmission and reception.
 
 endif
