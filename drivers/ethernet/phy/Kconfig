@@ -118,6 +118,13 @@ config PHY_MONITOR_PERIOD
 	  periodically executed to detect and report any changes in the
 	  PHY link status to the operating system.
 
+config PHY_BMSR_DOUBLE_READ
+	bool "Double read of BMSR status register"
+	help
+	  On some PHY chips, the status bits are latched, so the first read may
+	  return incorrect status. Performing a second read ensures the values
+	  are up to date.
+
 config PHY_OA_TC14_PLCA_LIB
 	bool "Open Alliance TC14 PLCA generic lib"
 	help

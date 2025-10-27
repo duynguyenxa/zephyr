@@ -176,6 +176,12 @@ static int update_link_state(const struct device *dev)
 		return -EIO;
 	}
 
+#if CONFIG_PHY_BMSR_DOUBLE_READ
+	if (phy_mii_reg_read(dev, MII_BMSR, &bmsr_reg) < 0) {
+		return -EIO;
+	}
+#endif
+
 	link_up = (bmsr_reg & MII_BMSR_LINK_STATUS) != 0U;
 
 	/* If link is down, we can stop here. */
@@ -246,10 +252,12 @@ static int check_autonegotiation_completion(const struct device *dev)
 		return -EIO;
 	}
 
+#if CONFIG_PHY_BMSR_DOUBLE_READ
 	/* Second read, clears the latched bits and gives the correct status */
 	if (phy_mii_reg_read(dev, MII_BMSR, &bmsr_reg) < 0) {
 		return -EIO;
 	}
+#endif
 
 	if ((bmsr_reg & MII_BMSR_AUTONEG_COMPLETE) == 0U) {
 		if (sys_timepoint_expired(data->autoneg_timeout)) {

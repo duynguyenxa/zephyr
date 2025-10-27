@@ -10,4 +10,11 @@ config NET_L2_ETHERNET
 
 endif # NETWORKING
 
+if ETH_PHY_DRIVER
+
+config PHY_BMSR_DOUBLE_READ
+	default y
+
+endif #ETH_PHY_DRIVER
+
 endif # BOARD_EK_RA8M1
